@@ -7,17 +7,18 @@ use std::sync::Arc;
 
 use delta_kernel_derive::{ToSchema, TryFromStructData};
 
+use super::one_hot_action;
 use crate::actions::{
     ADD_NAME, ADD_SCHEMA, COMMIT_INFO_NAME, DOMAIN_METADATA_NAME, DomainMetadata, METADATA_NAME,
-    NUM_RECORDS, PROTOCOL_NAME, REMOVE_NAME, SET_TRANSACTION_NAME, get_commit_schema,
+    NUM_RECORDS, PROTOCOL_NAME, REMOVE_NAME, SET_TRANSACTION_NAME, TIGHT_BOUNDS, get_commit_schema,
 };
 use crate::expressions::{Expression, Scalar, UnaryExpressionOp, col, column_name, lit, null_lit};
 use crate::plans::ir::nodes::Agg;
 use crate::plans::{PlanBuilder, PlanExecutor, PlanExecutorExt, RelationRef};
 use crate::row_tracking::{ROW_TRACKING_INITIAL_HIGH_WATER_MARK, RowTrackingDomainMetadata};
-use crate::scan::log_replay::STATS_PARSED_NAME;
-use crate::schema::{DataType, schema_ref};
-use crate::transaction::actions::build_remove_action_projection;
+use crate::scan::log_replay::{STATS_NAME, STATS_PARSED_NAME};
+use crate::schema::{DataType, StructField, schema_ref};
+use crate::transaction::actions::{build_dv_add_projection, build_remove_action_projection};
 use crate::transaction::{Declarative, NonfileCommitActions, Transaction};
 use crate::{Engine, KernelError, KernelResult, Version, version_as_i64};
 
@@ -34,10 +35,8 @@ impl<S> Transaction<S, Declarative> {
         engine: &dyn Engine,
         executor: &dyn PlanExecutor,
         nonfile: &NonfileCommitActions,
+        dv_updates: Option<&RelationRef>,
     ) -> KernelResult<CommitBatches> {
-        if !self.staged_data_changes.dv_updates.is_empty() {
-            return Err(KernelError::unsupported("Declarative DV update actions"));
-        }
         if self.is_adaptive_metadata_enabled() {
             return Err(KernelError::unsupported(
                 "Declarative adaptive metadata actions",
@@ -55,6 +54,35 @@ impl<S> Transaction<S, Declarative> {
 
         // Convert all staged changes into action relations
         let mut action_plans = Vec::new();
+        if let Some(updates) = dv_updates {
+            let to_json = Expression::unary(UnaryExpressionOp::TO_JSON, col!(STATS_PARSED_NAME));
+            // The Remove carries the original stats and the replacement Add carries wide bounds.
+            let matched = PlanBuilder::relation_source(updates.clone());
+            let removes = matched.clone().project_patch(|patch| {
+                patch.append(
+                    StructField::nullable(STATS_NAME, DataType::STRING),
+                    to_json.clone(),
+                )
+            })?;
+            let adds = matched.project_patch(|patch| {
+                patch
+                    .drop_if_exists_at([STATS_PARSED_NAME], TIGHT_BOUNDS)
+                    .append_at(
+                        [STATS_PARSED_NAME],
+                        StructField::nullable(TIGHT_BOUNDS, DataType::BOOLEAN),
+                        lit(false),
+                    )
+            })?;
+            let remove = build_remove_action_projection(
+                self.commit_timestamp,
+                self.data_change,
+                false,
+                false,
+            );
+            let add = build_dv_add_projection(self.data_change, col!("newDeletionVector"), to_json);
+            action_plans.push(project_to_actions(adds, ADD_NAME, add)?);
+            action_plans.push(project_to_actions(removes, REMOVE_NAME, remove)?);
+        }
         let staged_adds = &self.staged_data_changes.add_files;
         if !staged_adds.is_empty() {
             action_plans.push(prepare_add_files(
@@ -179,14 +207,7 @@ fn project_to_actions(
     action: Expression,
 ) -> KernelResult<PlanBuilder> {
     let schema = get_commit_schema();
-    let columns = schema.fields().map(|field| {
-        if field.name() == name {
-            action.clone()
-        } else {
-            null_lit(field.data_type().clone())
-        }
-    });
-    input.project(Expression::struct_from(columns), schema.clone())
+    input.project(one_hot_action(schema, name, action), schema.clone())
 }
 
 struct RowTrackingInfo {

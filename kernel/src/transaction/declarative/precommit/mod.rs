@@ -13,35 +13,41 @@
 //! The pre-commit validation plan has the following shape:
 //!
 //! 1. Validate staged schemas and select common input fields plus the table's statistics subtree,
-//!    then UNION staged adds and removes into a single input stream.
+//!    then UNION adds, removes, and matched DV updates into a single input stream.
 //! 2. PROJECT a nullable error struct for each check, using its `project_error` expression.
 //!    Disabled checks retain their result slots with a null error struct.
 //! 3. AGGREGATE into a single summary row, taking the FIRST_NON_NULL error struct for each check.
 //!
-//! The plan output is decoded into [`CheckResults`]. A null error struct means the check passed;
-//! a present error struct means it failed, even when all its fields are null. [`validate_result`]
-//! examines the summary in selected-check order and returns the first failing check's error.
+//! The summary is decoded into [`CheckResults`]. A null error struct means the
+//! check passed; a present error struct means it failed, even when all its fields are null.
+//! [`validate_result`] examines the summary in selected-check order and returns the first failing
+//! check's error.
 
 mod checks;
 
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 pub(super) use checks::{
-    AddFileFieldsCheck, AppendOnlyCheck, ClusteringStatsCheck, NumRecordsCheck,
+    AddFileFieldsCheck, AppendOnlyCheck, ClusteringStatsCheck, DvUpdateCheck, NumRecordsCheck,
     PartitionValuesCheck, RemoveFileFieldsCheck,
 };
 use checks::{
-    AddFileFieldsError, AppendOnlyError, ClusteringStatsError, NumRecordsError,
+    AddFileFieldsError, AppendOnlyError, ClusteringStatsError, DvIssue, NumRecordsError,
     PartitionValuesError, RemoveFileFieldsError,
 };
 use delta_kernel_derive::{ToSchema, TryFromStructData};
 
-use crate::expressions::{ColumnName, Expression, StructData, col, null_lit};
+use super::one_hot_action;
+use crate::actions::deletion_vector::DeletionVectorDescriptor;
+use crate::actions::{ADD_NAME, REMOVE_NAME};
+use crate::expressions::{
+    ColumnName, Expression, Predicate, StructData, col, column_name, lit, null_lit,
+};
 use crate::plans::ir::nodes::{Agg, Aggregate};
-use crate::plans::{Plan, PlanBuilder, RelationRef};
+use crate::plans::{Plan, PlanBuilder, PlanExecutor, PlanExecutorExt as _, RelationRef};
+use crate::scan::log_replay::{SCAN_ROW_SCHEMA, STATS_PARSED_NAME};
 use crate::schema::compare::SchemaComparison;
-use crate::schema::{DataType, SchemaRef, StructField, StructType, ToSchema, lazy_schema_ref};
-use crate::struct_patch::StructPatchBuilder;
+use crate::schema::{DataType, StructField, StructType, ToSchema, schema_ref};
 use crate::{KernelError, KernelResult};
 
 /// Checks selected from the transaction's effective configuration, in validation order.
@@ -50,6 +56,8 @@ pub(super) type CheckList = Vec<Box<dyn DynStagedDataCheck>>;
 /// One optional failure per check; several checks may fail in the same summary.
 #[derive(ToSchema, TryFromStructData)]
 pub(super) struct CheckResults {
+    dv_issue: Option<DvIssue>,
+    pub(super) num_dv_updates: i64,
     add_fields: Option<AddFileFieldsError>,
     remove_fields: Option<RemoveFileFieldsError>,
     partition_values: Option<PartitionValuesError>,
@@ -63,8 +71,8 @@ pub(super) struct CheckResults {
 /// Each check projects a null error struct if the check passed, or a present error struct if the
 /// check failed, even when all error fields are null.
 ///
-/// A check's inputs must be present in [`INPUT_SCHEMA`]. Its [`NAME`](Self::NAME) must match its
-/// camelCase schema field in [`CheckResults`].
+/// A check's inputs must be present in the shared input from [`build_input`]. Its
+/// [`NAME`](Self::NAME) must match its camelCase schema field in [`CheckResults`].
 pub(super) trait StagedDataCheck {
     /// Typed details from a failing row, with conversion and schema derived from its fields.
     type ErrorInfo: TryFrom<StructData, Error = KernelError> + ToSchema;
@@ -104,20 +112,27 @@ impl<C: StagedDataCheck> DynStagedDataCheck for C {
     }
 }
 
-/// Builds a declarative plan with a single-row summary containing results from the given `checks`.
+/// Builds the summary for the selected checks.
 /// `stats_schema` comes from the transaction's table configuration, independently of the checks.
 pub(super) fn build_plan(
     adds: &[RelationRef],
     removes: &[RelationRef],
     checks: &[Box<dyn DynStagedDataCheck>],
     stats_schema: &StructType,
+    dv_updates: Option<&RelationRef>,
+    dedup: bool,
 ) -> KernelResult<Plan> {
     if checks.is_empty() {
         return Err(KernelError::internal_error(
             "Pre-commit validation requires checks",
         ));
     }
-    let input = build_input(adds, removes, stats_schema)?;
+    let input = build_input(adds, removes, stats_schema, dv_updates)?;
+    let input = if dedup && dv_updates.is_some() {
+        PlanBuilder::union_all([input.clone(), duplicate_actions(input)?])?
+    } else {
+        input
+    };
 
     let schema = CheckResults::schema_ref();
     for check in checks {
@@ -126,20 +141,53 @@ pub(super) fn build_plan(
             .map_err(|_| invalid_summary(format!("Unknown check: {:?}", check.name())))?;
     }
     let expressions = schema.fields().map(|field| {
+        if field.name() == "numDvUpdates" {
+            return Expression::case_when(
+                [(col!(DV_UPDATE).is_not_null(), lit(1i64))],
+                null_lit(DataType::LONG),
+            );
+        }
         checks
             .iter()
-            .find(|check| check.name() == field.name())
+            .filter(|check| check.name() == field.name())
             .map(|check| check.project_error())
+            .reduce(|a, b| Expression::coalesce([a, b]))
             .unwrap_or_else(|| null_lit(field.data_type().clone()))
     });
-    let input = input.project(Expression::struct_from(expressions), schema.clone())?;
+    let project_schema = crate::schema::SchemaStructPatchBuilder::new()
+        .replace(
+            "numDvUpdates",
+            StructField::nullable("numDvUpdates", DataType::LONG),
+        )
+        .build(schema)?;
+    let input = input.project(
+        Expression::struct_from(expressions),
+        Arc::new(project_schema),
+    )?;
 
-    let mut aggregate = Aggregate::ungrouped(schema.clone());
+    let mut aggregate = Aggregate::ungrouped(input.schema().clone());
     for field in schema.fields() {
         let name = field.name();
-        aggregate = aggregate.aggregate_as(Agg::first_non_null(ColumnName::new([name])), name);
+        let column = ColumnName::new([name]);
+        let agg = if name == "numDvUpdates" {
+            Agg::count(column)
+        } else {
+            Agg::first_non_null(column)
+        };
+        aggregate = aggregate.aggregate_as(agg, name);
     }
     input.aggregate(aggregate)?.build()
+}
+
+pub(super) fn execute_checks(
+    executor: &dyn PlanExecutor,
+    plan: Plan,
+    checks: &CheckList,
+) -> KernelResult<u64> {
+    let summary: CheckResults = executor.execute_plan_into(plan)?;
+    let count = summary.num_dv_updates;
+    validate_result(summary, checks)?;
+    u64::try_from(count).map_err(|_| KernelError::internal_error("Negative DV update count"))
 }
 
 /// Returns the first failing check in selection order.
@@ -155,51 +203,46 @@ pub(super) fn validate_result(
     Ok(())
 }
 
+pub(super) const DV_UPDATE: &str = "dvUpdate";
+
 fn build_input(
     adds: &[RelationRef],
     removes: &[RelationRef],
     stats_schema: &StructType,
+    dv_updates: Option<&RelationRef>,
 ) -> KernelResult<PlanBuilder> {
-    let schema = Arc::new(
-        StructPatchBuilder::<StructField>::new()
-            .replace_at(
-                ["add"],
-                "stats",
-                StructField::nullable("stats", stats_schema.clone()),
-            )
-            .build(&INPUT_SCHEMA)?,
-    );
-    let add_type = schema.field_at(&ColumnName::new(["add"]))?.data_type();
-    let remove_type = schema.field_at(&ColumnName::new(["remove"]))?.data_type();
-    let add_row = Expression::struct_from([
-        Expression::struct_from([
-            col!("path"),
-            col!("partitionValues"),
-            col!("size"),
-            col!("modificationTime"),
-            col!("stats"),
-        ]),
-        null_lit(remove_type.clone()),
-    ]);
-    let remove_row = Expression::struct_from([
-        null_lit(add_type.clone()),
-        Expression::struct_from([col!("path"), col!("size")]),
-    ]);
+    let add = schema_ref! {
+        nullable "path": STRING,
+        nullable "partitionValues": { STRING => nullable STRING },
+        nullable "size": LONG,
+        nullable "modificationTime": LONG,
+        nullable "stats": (stats_schema.clone()),
+    };
+    let remove = SCAN_ROW_SCHEMA.project(&["path", "size", "deletionVector"])?;
+    let dv_update = schema_ref! {
+        ..(add.fields()),
+        nullable "deletionVector": (DeletionVectorDescriptor::to_schema()),
+        nullable "newDeletionVector": (DeletionVectorDescriptor::to_schema()),
+        nullable "baseRowId": LONG,
+        nullable "defaultRowCommitVersion": LONG,
+        nullable "matchError": STRING,
+    };
+    let schema = schema_ref! {
+        nullable ADD_NAME: (add.clone()),
+        nullable REMOVE_NAME: (remove.clone()),
+        nullable DV_UPDATE: (dv_update.clone()),
+    };
     let mut inputs = Vec::new();
-    for (relations, row, data_type) in [
-        (adds, add_row, add_type),
-        (removes, remove_row, remove_type),
-    ] {
-        let DataType::Struct(required) = data_type else {
-            return Err(KernelError::internal_error("Expected an action struct"));
-        };
-        let required = required.leaves(None);
+    for (action, relations, fields) in [(ADD_NAME, adds, add), (REMOVE_NAME, removes, remove)] {
+        let required = fields.leaves(None);
         let (columns, types) = required.as_ref();
+        let row =
+            Expression::struct_from(fields.field_names().map(|name| Expression::column([name])));
+        let row = one_hot_action(&schema, action, row);
         for relation in relations {
             for (column, expected) in columns.iter().zip(types) {
                 let actual = relation.schema().field_at(column)?.data_type();
-                // Reading without widening accepts non-nullable map values where the input
-                // schema expects nullable values.
+                // Accept non-nullable map values where the input expects nullable values.
                 if actual.can_read_as_without_type_widening(expected).is_err() {
                     return Err(KernelError::schema(format!(
                         "Unexpected input type at {column}; expected {expected}, got {actual}"
@@ -212,10 +255,108 @@ fn build_input(
             );
         }
     }
+    if let Some(updates) = dv_updates {
+        let stats = updates
+            .schema()
+            .field_at(&column_name!(STATS_PARSED_NAME))?;
+        let row =
+            Expression::struct_from(dv_update.fields().map(|field| match field.name().as_str() {
+                "stats" => validation_stats(
+                    column_name!(STATS_PARSED_NAME),
+                    Some(stats.data_type()),
+                    field.data_type(),
+                ),
+                name @ ("partitionValues" | "baseRowId" | "defaultRowCommitVersion") => {
+                    Expression::column(["fileConstantValues", name])
+                }
+                name => Expression::column([name]),
+            }));
+        inputs.push(
+            PlanBuilder::relation_source(updates.clone())
+                .project(one_hot_action(&schema, DV_UPDATE, row), schema.clone())?,
+        );
+    }
     if inputs.is_empty() {
         PlanBuilder::values(schema, vec![])
     } else {
         PlanBuilder::union_all(inputs)
+    }
+}
+
+fn duplicate_actions(input: PlanBuilder) -> KernelResult<PlanBuilder> {
+    let schema = input.schema().clone();
+    let marker =
+        |predicate| Expression::case_when([(predicate, lit(1i64))], null_lit(DataType::LONG));
+    let markers = schema_ref! {
+        nullable "path": STRING,
+        nullable "add": LONG,
+        nullable "remove": LONG,
+        nullable "withoutDv": LONG,
+    };
+    let counts = input
+        .filter(col!(DV_UPDATE, "matchError").is_null())?
+        .project(
+            Expression::struct_from([
+                Expression::coalesce([
+                    col!("add.path"),
+                    col!("remove.path"),
+                    col!(DV_UPDATE, "path"),
+                ]),
+                marker(Predicate::or(
+                    col!("add").is_not_null(),
+                    col!(DV_UPDATE).is_not_null(),
+                )),
+                marker(Predicate::or(
+                    col!("remove").is_not_null(),
+                    col!(DV_UPDATE).is_not_null(),
+                )),
+                marker(Predicate::and(
+                    col!(DV_UPDATE).is_null(),
+                    col!("remove.deletionVector").is_null(),
+                )),
+            ]),
+            markers,
+        )?
+        .aggregate_by([column_name!("path")], |agg| {
+            agg.aggregate_as(Agg::count(column_name!("add")), "adds")
+                .aggregate_as(Agg::count(column_name!("remove")), "removes")
+                .aggregate_as(Agg::count(column_name!("withoutDv")), "withoutDv")
+        })?;
+    let duplicate = Predicate::or_from(
+        ["adds", "removes", "withoutDv"].map(|name| Expression::column([name]).gt(lit(1i64))),
+    );
+    let DataType::Struct(fields) = schema.field_at(&column_name!(DV_UPDATE))?.data_type() else {
+        return Err(KernelError::internal_error("Expected a DV update struct"));
+    };
+    let error = Expression::struct_from(fields.fields().map(|field| match field.name().as_str() {
+        "path" => col!("path"),
+        "matchError" => lit("Duplicate file action in deletion vector transaction"),
+        _ => null_lit(field.data_type().clone()),
+    }));
+    counts
+        .filter(duplicate)?
+        .project(one_hot_action(&schema, DV_UPDATE, error), schema)
+}
+
+// A scan may omit table statistics or supply extra fields. Only the checks use the table's layout.
+fn validation_stats(path: ColumnName, source: Option<&DataType>, target: &DataType) -> Expression {
+    match (source, target) {
+        (Some(DataType::Struct(source)), DataType::Struct(target)) => {
+            let fields = target.fields().map(|field| {
+                let child = path.join(&ColumnName::new([field.name()]));
+                validation_stats(
+                    child,
+                    source.field(field.name()).map(StructField::data_type),
+                    field.data_type(),
+                )
+            });
+            Expression::struct_with_nullability_from(
+                fields,
+                Expression::from(Predicate::is_not_null(path.clone())),
+            )
+        }
+        (Some(source), target) if source == target => Expression::from(path),
+        _ => null_lit(target.clone()),
     }
 }
 
@@ -225,21 +366,6 @@ fn invalid_summary(message: impl AsRef<str>) -> KernelError {
         message.as_ref()
     ))
 }
-
-/// Common action fields. Plan construction replaces `add.stats` with the table's statistics schema.
-static INPUT_SCHEMA: LazyLock<SchemaRef> = lazy_schema_ref! {
-    nullable "add": {
-        nullable "path": STRING,
-        nullable "partitionValues": { STRING => nullable STRING },
-        nullable "size": LONG,
-        nullable "modificationTime": LONG,
-        nullable "stats": { nullable "numRecords": LONG },
-    },
-    nullable "remove": {
-        nullable "path": STRING,
-        nullable "size": LONG,
-    },
-};
 
 #[cfg(test)]
 mod tests;

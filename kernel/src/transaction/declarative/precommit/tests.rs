@@ -6,7 +6,7 @@ use crate::arrow::compute::concat_batches;
 use crate::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt};
 use crate::engine::sync::plan::SyncPlanExecutor;
 use crate::expressions::{MapData, Scalar, col, lit};
-use crate::plans::{Operation, PlanExecutor, PlanExecutorExt as _, PlanResult};
+use crate::plans::{Operation, PlanExecutor, PlanResult};
 use crate::schema::{MapType, SchemaStructPatchBuilder, schema_ref};
 use crate::transaction::declarative::test_utils::{
     STATS_SCHEMA, StagedAction, Stats, add, add_input, add_with_partition_values, add_with_stats,
@@ -34,7 +34,7 @@ fn run_checks(checks: CheckList, actions: &[StagedAction]) -> KernelResult<()> {
             StagedAction::Remove { .. } => removes.push(relation),
         }
     }
-    let plan = build_plan(&adds, &removes, &checks, &STATS_SCHEMA)?;
+    let plan = build_plan(&adds, &removes, &checks, &STATS_SCHEMA, None, false)?;
     let summary = executor.execute_plan_into(plan)?;
     validate_result(summary, &checks)
 }
@@ -79,7 +79,7 @@ fn add_file_fields(
     #[case] error: Option<&str>,
 ) -> KernelResult<()> {
     assert_result(
-        run_checks(vec![Box::new(AddFileFieldsCheck)], actions),
+        run_checks(vec![Box::new(AddFileFieldsCheck(ADD_NAME))], actions),
         error,
     )
 }
@@ -114,7 +114,10 @@ fn remove_file_fields(
 #[case::mixed(&[add(Some("added"), Some(1), Some(1)), remove(Some("part"), Some(1))],
     Some("cannot remove file for 'part'"))]
 fn append_only(#[case] actions: &[StagedAction], #[case] error: Option<&str>) -> KernelResult<()> {
-    assert_result(run_checks(vec![Box::new(AppendOnlyCheck)], actions), error)
+    assert_result(
+        run_checks(vec![Box::new(AppendOnlyCheck(REMOVE_NAME))], actions),
+        error,
+    )
 }
 
 const fn stats(nr: Option<i64>, nc: Option<i64>, min: Option<i64>, max: Option<i64>) -> Stats {
@@ -144,7 +147,10 @@ fn record_count_is_present_and_non_negative(
     #[case] actions: &[StagedAction],
     #[case] error: Option<&str>,
 ) -> KernelResult<()> {
-    assert_result(run_checks(vec![Box::new(NumRecordsCheck)], actions), error)
+    assert_result(
+        run_checks(vec![Box::new(NumRecordsCheck(ADD_NAME))], actions),
+        error,
+    )
 }
 
 #[rstest]
@@ -172,7 +178,7 @@ fn clustering_statistics(
     #[case] error: Option<&str>,
 ) -> KernelResult<()> {
     let column = ColumnName::new(["physical.id"]);
-    let check = ClusteringStatsCheck::new([(column, DataType::LONG)])?;
+    let check = ClusteringStatsCheck::new(ADD_NAME, [(column, DataType::LONG)])?;
     assert_eq!(check.name(), "clusteringStats");
     assert_result(run_checks(vec![Box::new(check)], actions), error)
 }
@@ -208,7 +214,8 @@ fn partition_values_match_partition_columns(
     #[case] actions: &[StagedAction],
     #[case] expected_error: Option<&str>,
 ) -> KernelResult<()> {
-    let check = PartitionValuesCheck::new(columns.iter().map(|column| column.to_string()))?;
+    let check =
+        PartitionValuesCheck::new(ADD_NAME, columns.iter().map(|column| column.to_string()))?;
     let result = run_checks(vec![Box::new(check)], actions);
     let Some(expected_error) = expected_error else {
         return result;
@@ -232,8 +239,11 @@ fn partition_values_check_validates_all_rows_in_a_batch() -> KernelResult<()> {
         add_with_partition_values("invalid", Some(&[])),
     ];
     let adds = vec![make_ref(&executor, &actions)?];
-    let checks: CheckList = vec![Box::new(PartitionValuesCheck::new(["p1".to_string()])?)];
-    let plan = build_plan(&adds, &[], &checks, &STATS_SCHEMA)?;
+    let checks: CheckList = vec![Box::new(PartitionValuesCheck::new(
+        ADD_NAME,
+        ["p1".to_string()],
+    )?)];
+    let plan = build_plan(&adds, &[], &checks, &STATS_SCHEMA, None, false)?;
     let summary = executor.execute_plan_into(plan)?;
     let error = validate_result(summary, &checks).unwrap_err();
     let is_partition_values_error = matches!(
@@ -265,10 +275,13 @@ fn partition_values_accept_non_nullable_map_values() -> KernelResult<()> {
     })?;
     let executor = SyncPlanExecutor::default();
     let adds = vec![executor.execute_and_retain("adds", input.build()?)?];
-    let checks: CheckList = vec![Box::new(PartitionValuesCheck::new(["p1".to_string()])?)];
+    let checks: CheckList = vec![Box::new(PartitionValuesCheck::new(
+        ADD_NAME,
+        ["p1".to_string()],
+    )?)];
 
     // WHEN: the pre-commit plan is built and executed.
-    let plan = build_plan(&adds, &[], &checks, &STATS_SCHEMA)?;
+    let plan = build_plan(&adds, &[], &checks, &STATS_SCHEMA, None, false)?;
     let results = executor.execute_plan_into(plan)?;
 
     // THEN: the input is accepted and the add passes the check.
@@ -344,16 +357,19 @@ fn clustering_statistics_identify_failing_physical_column(
     let executor = SyncPlanExecutor::default();
     let source = executor.execute_and_retain("adds", input.build()?)?;
     let checks: CheckList = vec![
-        Box::new(AddFileFieldsCheck),
-        Box::new(ClusteringStatsCheck::new([
-            (ColumnName::new(["physical.id"]), DataType::LONG),
-            (
-                ColumnName::new(["parent", "physical.tag"]),
-                DataType::STRING,
-            ),
-        ])?),
+        Box::new(AddFileFieldsCheck(ADD_NAME)),
+        Box::new(ClusteringStatsCheck::new(
+            ADD_NAME,
+            [
+                (ColumnName::new(["physical.id"]), DataType::LONG),
+                (
+                    ColumnName::new(["parent", "physical.tag"]),
+                    DataType::STRING,
+                ),
+            ],
+        )?),
     ];
-    let plan = build_plan(&[source], &[], &checks, &stats_schema)?;
+    let plan = build_plan(&[source], &[], &checks, &stats_schema, None, false)?;
     assert_eq!(plan.schema, *CheckResults::schema_ref());
     let summary = executor.execute_plan_into(plan)?;
     let result = validate_result(summary, &checks);
@@ -387,7 +403,7 @@ fn build_plan_rejects_unknown_check_name() {
     }
     let checks: CheckList = vec![Box::new(UnknownCheck)];
     // WHEN: the plan validates its selected checks.
-    let result = build_plan(&[], &[], &checks, &STATS_SCHEMA);
+    let result = build_plan(&[], &[], &checks, &STATS_SCHEMA, None, false);
     // THEN: the diagnostic identifies the invalid check name.
     assert_result_error_with_message(result, r#"Unknown check: "append_only""#);
 }
@@ -398,19 +414,25 @@ fn common_input_schema_keeps_table_statistics_independently_of_checks() -> Kerne
         nullable "numRecords": LONG,
         nullable "minValues": { nullable "unused_by_checks": DOUBLE },
     };
-    let input = build_input(&[], &[], &stats_schema)?.build()?;
+    let input = build_input(&[], &[], &stats_schema, None)?.build()?;
     assert_eq!(
-        input
-            .schema
-            .field_at(&ColumnName::new(["add", "stats"]))?
-            .data_type(),
-        &DataType::from(stats_schema.clone()),
+        input.schema.field_names().collect::<Vec<_>>(),
+        [ADD_NAME, REMOVE_NAME, DV_UPDATE]
     );
+    for action in [ADD_NAME, DV_UPDATE] {
+        assert_eq!(
+            input
+                .schema
+                .field_at(&ColumnName::new([action, "stats"]))?
+                .data_type(),
+            &DataType::from(stats_schema.clone()),
+        );
+    }
     for check in [
-        Box::new(AddFileFieldsCheck) as Box<dyn DynStagedDataCheck>,
-        Box::new(AppendOnlyCheck),
+        Box::new(AddFileFieldsCheck(ADD_NAME)) as Box<dyn DynStagedDataCheck>,
+        Box::new(AppendOnlyCheck(REMOVE_NAME)),
     ] {
-        let plan = build_plan(&[], &[], &[check], &stats_schema)?;
+        let plan = build_plan(&[], &[], &[check], &stats_schema, None, false)?;
         assert_eq!(plan.schema, *CheckResults::schema_ref());
     }
     Ok(())
@@ -458,11 +480,11 @@ fn rejects_missing_or_mistyped_input_columns(
             .build()?
             .schema
     } else {
-        schema_ref! { nullable "path": STRING, nullable "size": LONG }
+        SCAN_ROW_SCHEMA.clone()
     };
     let source = RelationRef::new("invalid", Arc::new(patch.build(&schema)?));
     let checks: CheckList = vec![
-        Box::new(AddFileFieldsCheck),
+        Box::new(AddFileFieldsCheck(ADD_NAME)),
         Box::new(RemoveFileFieldsCheck),
     ];
     let (adds, removes) = if is_add {
@@ -470,7 +492,7 @@ fn rejects_missing_or_mistyped_input_columns(
     } else {
         (vec![], vec![source])
     };
-    let error = build_plan(&adds, &removes, &checks, &STATS_SCHEMA).unwrap_err();
+    let error = build_plan(&adds, &removes, &checks, &STATS_SCHEMA, None, false).unwrap_err();
     assert!(error.to_string().contains(expected_error), "{error}");
     Ok(())
 }
@@ -479,7 +501,7 @@ fn rejects_missing_or_mistyped_input_columns(
 fn empty_inputs(#[values(false, true)] with_source: bool) -> KernelResult<()> {
     let executor = SyncPlanExecutor::default();
     let checks: CheckList = vec![
-        Box::new(AddFileFieldsCheck),
+        Box::new(AddFileFieldsCheck(ADD_NAME)),
         Box::new(RemoveFileFieldsCheck),
     ];
     let sources = if with_source {
@@ -488,7 +510,7 @@ fn empty_inputs(#[values(false, true)] with_source: bool) -> KernelResult<()> {
     } else {
         vec![]
     };
-    let plan = build_plan(&sources, &[], &checks, &STATS_SCHEMA)?;
+    let plan = build_plan(&sources, &[], &checks, &STATS_SCHEMA, None, false)?;
     let summary = executor.execute_plan_into(plan)?;
     validate_result(summary, &checks)
 }
@@ -516,7 +538,7 @@ fn summary_stream_cardinality_and_errors(
     #[values(false, true)] invalid_size: bool,
 ) -> KernelResult<()> {
     // GIVEN: a valid or failing summary split into batches, with an optional later stream error.
-    let checks: CheckList = vec![Box::new(AddFileFieldsCheck)];
+    let checks: CheckList = vec![Box::new(AddFileFieldsCheck(ADD_NAME))];
     let executor = SyncPlanExecutor::default();
     let source = executor.execute_and_retain(
         "adds",
@@ -527,7 +549,7 @@ fn summary_stream_cardinality_and_errors(
         )?
         .build()?,
     )?;
-    let plan = build_plan(&[source], &[], &checks, &STATS_SCHEMA)?;
+    let plan = build_plan(&[source], &[], &checks, &STATS_SCHEMA, None, false)?;
     let template = executor
         .execute_plan(plan.clone())?
         .into_data()?
@@ -570,7 +592,7 @@ fn check_priority_follows_check_list(
     #[case] expected_error: &str,
 ) -> KernelResult<()> {
     let mut checks: CheckList = vec![
-        Box::new(AddFileFieldsCheck),
+        Box::new(AddFileFieldsCheck(ADD_NAME)),
         Box::new(RemoveFileFieldsCheck),
     ];
     if reverse {

@@ -1193,13 +1193,33 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         self.effective_table_config = table_config;
     }
 
+    /// Requires an existing table with deletion vector writes enabled.
+    fn ensure_deletion_vectors_enabled(&self) -> KernelResult<()> {
+        if self.is_create_table() {
+            return Err(KernelError::generic(
+                "Deletion vector operations require an existing table",
+            ));
+        }
+        if !self
+            .effective_table_config
+            .is_feature_enabled(&TableFeature::DeletionVectors)
+        {
+            return Err(KernelError::unsupported(
+                "Deletion vector writes require reader version 3, writer version 7, the \
+                 'deletionVectors' feature in both reader and writer features, and the \
+                 `delta.enableDeletionVectors` table property set to `true`",
+            ));
+        }
+        Ok(())
+    }
+
     /// Performs all pre-commit validations based on configured transaction settings.
     /// This method does not introspect into staged file-actions (see validate_file_actions
     /// instead).
-    fn validate_commit(&self) -> KernelResult<()> {
+    fn validate_commit(&self, has_dv_updates: bool) -> KernelResult<()> {
         // Kernel cannot distinguish Remove actions and DV updates that only delete rows from those
         // that accompany copied or updated rows, so both require the preservation acknowledgment.
-        if self.staged_data_changes.has_removes() || self.staged_data_changes.has_dv_updates() {
+        if self.staged_data_changes.has_removes() || has_dv_updates {
             self.effective_table_config
                 .validate_feature_support_for_remove()?;
             self.ensure_row_tracking_preservation_acknowledged()?;
@@ -1242,7 +1262,7 @@ impl<STATE, MODE: ExecutionMode> Transaction<STATE, MODE> {
         // files.
         if !self.is_create_table()
             && self.staged_data_changes.has_adds()
-            && (self.staged_data_changes.has_removes() || self.staged_data_changes.has_dv_updates())
+            && (self.staged_data_changes.has_removes() || has_dv_updates)
             && self.data_change
         {
             let cdf_enabled = self
@@ -2888,13 +2908,13 @@ mod tests {
             .with_properties([(ENABLE_ROW_TRACKING, true), (ENABLE_CHANGE_DATA_FEED, true)])
             .build();
         add_dummy_file(&mut txn);
-        txn.validate_commit()?;
+        txn.validate_commit(txn.staged_data_changes.has_dv_updates())?;
 
         // Blind append validations only consider staged DV updates (not whether any selection
         // vector actually matched), so a blind append is still disallowed.
         txn.is_blind_append = true;
         assert_result_error_with_message(
-            txn.validate_commit(),
+            txn.validate_commit(txn.staged_data_changes.has_dv_updates()),
             "Blind append cannot update deletion vectors",
         );
         Ok(())

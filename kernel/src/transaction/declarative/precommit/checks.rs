@@ -1,8 +1,8 @@
 use delta_kernel_derive::{ToSchema, TryFromStructData};
 
-use super::{CheckResults, StagedDataCheck, invalid_summary};
+use super::{CheckResults, DV_UPDATE, StagedDataCheck, invalid_summary};
 use crate::actions::{MAX_VALUES, MIN_VALUES, NULL_COUNT};
-use crate::expressions::{ColumnName, Expression, Predicate, col, lit};
+use crate::expressions::{ColumnName, Expression, Predicate, col, lit, null_lit};
 use crate::schema::DataType;
 use crate::transaction::stats_verifier::{self, column_types_for};
 use crate::utils::require;
@@ -14,7 +14,9 @@ use crate::{KernelError, KernelResult};
 /// Requires every staged add to have a nonempty path, a non-negative size, and a modification time.
 /// The materialized error contains `path`, `size`, and `modification_time` from a failing row,
 /// including nulls for missing fields.
-pub(in crate::transaction::declarative) struct AddFileFieldsCheck;
+pub(in crate::transaction::declarative) struct AddFileFieldsCheck(
+    pub(in crate::transaction::declarative) &'static str,
+);
 
 /// The file fields retained when an add fails validation.
 #[derive(ToSchema, TryFromStructData)]
@@ -34,22 +36,21 @@ impl StagedDataCheck for AddFileFieldsCheck {
     }
 
     fn project_error(&self) -> Expression {
+        let path = Expression::column([self.0, "path"]);
+        let size = Expression::column([self.0, "size"]);
+        let modified = Expression::column([self.0, "modificationTime"]);
         let is_failed = Predicate::and(
-            Predicate::is_not_null(col!("add")),
+            Expression::column([self.0]).is_not_null(),
             Predicate::or_from([
-                Predicate::is_null(col!("add.path")),
-                Predicate::eq(col!("add.path"), lit("")),
-                Predicate::is_null(col!("add.size")),
-                Predicate::lt(col!("add.size"), lit(0i64)),
-                Predicate::is_null(col!("add.modificationTime")),
+                path.clone().is_null(),
+                path.clone().eq(lit("")),
+                size.clone().is_null(),
+                size.clone().lt(lit(0i64)),
+                modified.clone().is_null(),
             ]),
         );
         Expression::struct_with_nullability_from(
-            [
-                col!("add.path"),
-                col!("add.size"),
-                col!("add.modificationTime"),
-            ],
+            [path, size, modified],
             Expression::from(is_failed),
         )
     }
@@ -108,7 +109,7 @@ impl StagedDataCheck for RemoveFileFieldsCheck {
 
     fn project_error(&self) -> Expression {
         let is_failed = Predicate::and(
-            Predicate::is_not_null(col!("remove")),
+            col!("remove").is_not_null(),
             Predicate::or_from([
                 Predicate::is_null(col!("remove.path")),
                 Predicate::eq(col!("remove.path"), lit("")),
@@ -150,7 +151,9 @@ impl StagedDataCheck for RemoveFileFieldsCheck {
 
 /// Rejects every staged remove when selected for an append-only, data-changing transaction.
 /// The materialized error contains the remove `path`, which may be null.
-pub(in crate::transaction::declarative) struct AppendOnlyCheck;
+pub(in crate::transaction::declarative) struct AppendOnlyCheck(
+    pub(in crate::transaction::declarative) &'static str,
+);
 
 /// The removed file rejected by an append-only check.
 #[derive(ToSchema, TryFromStructData)]
@@ -169,8 +172,8 @@ impl StagedDataCheck for AppendOnlyCheck {
 
     fn project_error(&self) -> Expression {
         Expression::struct_with_nullability_from(
-            [col!("remove.path")],
-            Expression::from(Predicate::is_not_null(col!("remove"))),
+            [Expression::column([self.0, "path"])],
+            Expression::from(Expression::column([self.0]).is_not_null()),
         )
     }
 
@@ -184,7 +187,9 @@ impl StagedDataCheck for AppendOnlyCheck {
 
 /// Requires every staged add to have a non-null, non-negative `stats.numRecords` value.
 /// The materialized error contains the add `path` and the invalid `num_records` value.
-pub(in crate::transaction::declarative) struct NumRecordsCheck;
+pub(in crate::transaction::declarative) struct NumRecordsCheck(
+    pub(in crate::transaction::declarative) &'static str,
+);
 
 /// The file and record count retained when record-count validation fails.
 #[derive(ToSchema, TryFromStructData)]
@@ -203,15 +208,13 @@ impl StagedDataCheck for NumRecordsCheck {
     }
 
     fn project_error(&self) -> Expression {
+        let count = Expression::column([self.0, "stats", "numRecords"]);
         let is_failed = Predicate::and(
-            Predicate::is_not_null(col!("add")),
-            Predicate::or(
-                Predicate::is_null(col!("add.stats.numRecords")),
-                Predicate::lt(col!("add.stats.numRecords"), lit(0i64)),
-            ),
+            Expression::column([self.0]).is_not_null(),
+            Predicate::or(count.clone().is_null(), count.clone().lt(lit(0i64))),
         );
         Expression::struct_with_nullability_from(
-            [col!("add.path"), col!("add.stats.numRecords")],
+            [Expression::column([self.0, "path"]), count],
             Expression::from(is_failed),
         )
     }
@@ -236,6 +239,7 @@ impl StagedDataCheck for NumRecordsCheck {
 /// The error retains one failing file/column pair: `path`, `num_records`, the physical `column`
 /// name, `null_count`, and `has_min` and `has_max` Booleans. It does not retain the bound values.
 pub(in crate::transaction::declarative) struct ClusteringStatsCheck {
+    action: &'static str,
     columns: Vec<ColumnName>,
 }
 
@@ -253,6 +257,7 @@ pub(in crate::transaction::declarative) struct ClusteringStatsError {
 impl ClusteringStatsCheck {
     /// Creates a check for physical columns and their types, rejecting unsupported stats types.
     pub(in crate::transaction::declarative) fn new(
+        action: &'static str,
         columns: impl IntoIterator<Item = (ColumnName, DataType)>,
     ) -> KernelResult<Self> {
         let columns = columns
@@ -267,28 +272,24 @@ impl ClusteringStatsCheck {
                 "Clustering statistics validation requires columns",
             ));
         }
-        Ok(Self { columns })
+        Ok(Self { action, columns })
     }
 
-    fn project_column_error(column: &ColumnName) -> Expression {
+    fn project_column_error(&self, column: &ColumnName) -> Expression {
         let stat = |category| {
             let path = stats_verifier::build_stat_path(column, category);
-            Expression::column(ColumnName::new(
-                std::iter::once("add").chain(path.iter().map(String::as_str)),
-            ))
+            Expression::from(ColumnName::new([self.action]).join(&path))
         };
+        let count = Expression::column([self.action, "stats", "numRecords"]);
         // A missing record count requires both bounds, just like unequal non-null counts.
-        // Explicit null tests make the failure guard Boolean even when comparison yields NULL.
-        let needs_bounds = Predicate::or(
-            Predicate::is_null(col!("add.stats.numRecords")),
-            Predicate::ne(col!("add.stats.numRecords"), stat(NULL_COUNT)),
-        );
+        let needs_bounds =
+            Predicate::or(count.clone().is_null(), count.clone().ne(stat(NULL_COUNT)));
         let missing_bounds = Predicate::or(
             Predicate::is_null(stat(MIN_VALUES)),
             Predicate::is_null(stat(MAX_VALUES)),
         );
         let is_failed = Predicate::and(
-            Predicate::is_not_null(col!("add")),
+            Expression::column([self.action]).is_not_null(),
             Predicate::or(
                 Predicate::is_null(stat(NULL_COUNT)),
                 Predicate::and(needs_bounds, missing_bounds),
@@ -296,8 +297,8 @@ impl ClusteringStatsCheck {
         );
         Expression::struct_with_nullability_from(
             [
-                col!("add.path"),
-                col!("add.stats.numRecords"),
+                Expression::column([self.action, "path"]),
+                count,
                 lit(column.to_string()),
                 stat(NULL_COUNT),
                 Predicate::is_not_null(stat(MIN_VALUES)).into(),
@@ -319,7 +320,11 @@ impl StagedDataCheck for ClusteringStatsCheck {
 
     fn project_error(&self) -> Expression {
         // All columns share one fixed error shape, with the failing column carried as data.
-        Expression::coalesce(self.columns.iter().map(Self::project_column_error))
+        Expression::coalesce(
+            self.columns
+                .iter()
+                .map(|column| self.project_column_error(column)),
+        )
     }
 
     fn build_error(sample: &Self::ErrorInfo) -> KernelResult<KernelError> {
@@ -355,6 +360,7 @@ impl StagedDataCheck for ClusteringStatsCheck {
 /// partition columns as keys. A key with a NULL value still counts as present. The materialized
 /// error contains the add `path` and the expected partition column names.
 pub(in crate::transaction::declarative) struct PartitionValuesCheck {
+    action: &'static str,
     columns: Vec<String>,
 }
 
@@ -368,6 +374,7 @@ pub(in crate::transaction::declarative) struct PartitionValuesError {
 impl PartitionValuesCheck {
     /// Creates a check for the table's physical partition column names, which may be empty.
     pub(in crate::transaction::declarative) fn new(
+        action: &'static str,
         columns: impl IntoIterator<Item = String>,
     ) -> KernelResult<Self> {
         let columns: Vec<String> = columns.into_iter().collect();
@@ -377,7 +384,24 @@ impl PartitionValuesCheck {
                 "Too many partition columns for partition values validation"
             )
         );
-        Ok(Self { columns })
+        Ok(Self { action, columns })
+    }
+
+    fn mismatch(&self, values: Expression) -> Predicate {
+        // `new` checks that the column count fits in an i32.
+        let num_columns = self.columns.len() as i32;
+        let mut mismatches = vec![
+            // `MAP_LEN` and `MAP_HAS_KEY` return NULL for a NULL map.
+            Predicate::is_null(values.clone()),
+            Predicate::ne(values.clone().map_len(), lit(num_columns)),
+        ];
+        for column in &self.columns {
+            mismatches.push(Predicate::not(Predicate::map_has_key(
+                values.clone(),
+                lit(column.as_str()),
+            )));
+        }
+        Predicate::or_from(mismatches)
     }
 }
 
@@ -394,35 +418,24 @@ impl StagedDataCheck for PartitionValuesCheck {
     /// the table has partition columns, or is missing one of the partition columns as a key:
     ///
     /// ```text
-    /// add IS NOT NULL AND OR(
-    ///     add.partitionValues IS NULL,
-    ///     MAP_LEN(add.partitionValues) != N,
-    ///     NOT MAP_HAS_KEY(add.partitionValues, column_1), ...)
+    /// action IS NOT NULL AND OR(
+    ///     partitionValues IS NULL,
+    ///     MAP_LEN(partitionValues) != N,
+    ///     NOT MAP_HAS_KEY(partitionValues, column_1), ...)
     /// ```
     ///
     /// A map with exactly N entries that contains all N columns has no other keys, so this also
     /// rejects extra and duplicate keys.
     fn project_error(&self) -> Expression {
-        let partition_values = || col!("add.partitionValues");
-        // `new` checks that the column count fits in an i32.
-        let num_columns = self.columns.len() as i32;
-        let mut mismatches = vec![
-            // `MAP_LEN` and `MAP_HAS_KEY` return NULL for a NULL map.
-            Predicate::is_null(partition_values()),
-            Predicate::ne(partition_values().map_len(), lit(num_columns)),
-        ];
-        for column in &self.columns {
-            mismatches.push(Predicate::not(Predicate::map_has_key(
-                partition_values(),
-                lit(column.as_str()),
-            )));
-        }
         let is_failed = Predicate::and(
-            Predicate::is_not_null(col!("add")),
-            Predicate::or_from(mismatches),
+            Expression::column([self.action]).is_not_null(),
+            self.mismatch(Expression::column([self.action, "partitionValues"])),
         );
         Expression::struct_with_nullability_from(
-            [col!("add.path"), lit(self.columns.join(", "))],
+            [
+                Expression::column([self.action, "path"]),
+                lit(self.columns.join(", ")),
+            ],
             Expression::from(is_failed),
         )
     }
@@ -434,6 +447,97 @@ impl StagedDataCheck for PartitionValuesCheck {
             "AddFile {context} has partitionValues that do not match the table's physical \
              partition columns [{expected}]"
         )))
+    }
+}
+
+/// Checks the matched scan row and the replacement descriptor before generating file actions.
+pub(in crate::transaction::declarative) struct DvUpdateCheck {
+    pub(in crate::transaction::declarative) row_tracking: bool,
+    pub(in crate::transaction::declarative) dedup: bool,
+}
+
+#[derive(ToSchema, TryFromStructData)]
+pub(in crate::transaction::declarative) struct DvIssue {
+    message: String,
+}
+
+impl StagedDataCheck for DvUpdateCheck {
+    type ErrorInfo = DvIssue;
+    const NAME: &'static str = "dvIssue";
+
+    fn project_error(&self) -> Expression {
+        let storage_type = col!(DV_UPDATE, "newDeletionVector.storageType");
+        let supported_types = [
+            "i",
+            "u",
+            "p",
+            #[cfg(feature = "adaptive-metadata-in-dev")]
+            "r",
+        ];
+        let mut issues = vec![
+            (
+                col!(DV_UPDATE, "matchError").is_not_null(),
+                col!(DV_UPDATE, "matchError"),
+            ),
+            (
+                Predicate::or_from([
+                    storage_type.clone().is_null(),
+                    Predicate::and_from(
+                        supported_types.map(|marker| storage_type.clone().ne(lit(marker))),
+                    ),
+                    col!(DV_UPDATE, "newDeletionVector.pathOrInlineDv").is_null(),
+                    col!(DV_UPDATE, "newDeletionVector.sizeInBytes").is_null(),
+                    col!(DV_UPDATE, "newDeletionVector.cardinality").is_null(),
+                    col!(DV_UPDATE, "newDeletionVector.sizeInBytes").lt(lit(0i32)),
+                    col!(DV_UPDATE, "newDeletionVector.cardinality").lt(lit(0i64)),
+                    col!(DV_UPDATE, "newDeletionVector.offset").lt(lit(0i32)),
+                    Predicate::and(
+                        col!(DV_UPDATE, "newDeletionVector.storageType").eq(lit("i")),
+                        col!(DV_UPDATE, "newDeletionVector.offset").is_not_null(),
+                    ),
+                ]),
+                lit("Invalid deletion vector descriptor or path"),
+            ),
+        ];
+        if self.row_tracking {
+            issues.push((
+                Predicate::or_from(
+                    ["baseRowId", "defaultRowCommitVersion"]
+                        .into_iter()
+                        .flat_map(|name| {
+                            let value = Expression::column([DV_UPDATE, name]);
+                            [value.clone().is_null(), value.lt(lit(0i64))]
+                        }),
+                ),
+                lit("Invalid row-tracking metadata for DV update"),
+            ));
+        }
+        if self.dedup {
+            let different = ["storageType", "pathOrInlineDv", "offset"].map(|field| {
+                Expression::column([DV_UPDATE, "newDeletionVector", field])
+                    .distinct(Expression::column([DV_UPDATE, "deletionVector", field]))
+            });
+            issues.push((
+                Predicate::not(Predicate::or_from(different)),
+                lit("Invalid unchanged deletion vector for DV update"),
+            ));
+        }
+        let message = Expression::case_when(issues, null_lit(DataType::STRING));
+        Expression::struct_with_nullability_from(
+            [message.clone()],
+            Expression::from(Predicate::and(
+                col!(DV_UPDATE).is_not_null(),
+                message.is_not_null(),
+            )),
+        )
+    }
+
+    fn build_error(sample: &Self::ErrorInfo) -> KernelResult<KernelError> {
+        Ok(KernelError::invalid_transaction_state(&sample.message))
+    }
+
+    fn slot(results: &CheckResults) -> Option<&Self::ErrorInfo> {
+        results.dv_issue.as_ref()
     }
 }
 
